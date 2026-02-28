@@ -2336,25 +2336,20 @@ class ReplicaFusionPipeline:
     def _finalize(self, t_start, last_frame, classifier):
         print(f"\n[Pipeline] Finished. Processing Time: {time.time() - t_start:.2f}s")
         
-        # --- FIX: Print Performance Stats ---
         print(f"{Log.HEADER}--- Performance Monitor ---{Log.END}")
         self.monitor.report()
         print(f"-------------------------------")
-        # ------------------------------------
 
-        # 1. Ensure Semantics are flushed
+        # 1. Flush semantics
         self.semantic_mapper.process_queue(classifier)
         
-        # OVO Spec III.3: Flush and stop async CLIP processor
         if self.use_async_clip and self.async_clip is not None:
             print("[Pipeline] Flushing async CLIP queue...")
             self.semantic_mapper.flush_async_clip(timeout=30.0)
             self.async_clip.stop()
             print(f"[AsyncCLIP] Final stats: {self.async_clip.items_processed} items, avg {self.async_clip.avg_process_time*1000:.1f}ms/item")
         
-        # 1b. Final instance fusion pass (replaces per-frame update_map)
-        # OVO only runs update_map on SLAM loop closures (rare). With vanilla SLAM there are none.
-        # We run it ONCE here to merge duplicate instances before evaluation.
+        # 1b. Final instance fusion
         print("[Pipeline] Running final instance fusion pass...")
         t_fusion = time.time()
         map_data = self.mapper.get_map()
@@ -2366,63 +2361,109 @@ class ReplicaFusionPipeline:
         pcd_pred, _, pcd_ins_ids = self.mapper.get_map()
         
         # 2. Load Evaluation Config
-        # For ScanNet: Use RAW labels from aggregation.json (per-scene open-vocabulary)
-        # For Replica: Use eval_info.yaml class_names_reduced
+        eval_mode = self.config.get("eval_mode", "academic")
         eval_config = {}
+        scene_to_full_map = {}  # Maps per-scene index -> 200-class index
         
         if isinstance(self.loader, ScanNet):
-            # ScanNet: Use RAW per-scene labels for true open-vocabulary evaluation
-            reduced_names = self.loader.class_names  # Raw labels from aggregation.json
-            print(f"[Eval] Using RAW per-scene labels: {reduced_names}")
+            script_dir = Path(__file__).parent
+            scannet200_config = script_dir / "scannet200.yaml"
             
-            # No mapping needed - predictions and GT both use raw label indices
-            eval_config = {
-                "class_names_reduced": reduced_names,
-                "num_classes": len(reduced_names),
-                "ignore": [-1],
-                "map_to_reduced": None  # No mapping for raw labels
-            }
+            if eval_mode == "academic" and scannet200_config.exists():
+                # ACADEMIC MODE: Use full 200-class taxonomy for evaluation
+                with open(scannet200_config, 'r') as f:
+                    full_config = yaml.safe_load(f)
+                reduced_names = full_config.get("class_names_reduced", [])
+                map_to_reduced = full_config.get("map_to_reduced", {})
+                
+                # Build mapping: per-scene class name -> 200-class index
+                per_scene_names = self.loader.class_names
+                unmapped_classes = []
+                
+                # Explicit mappings for scene-specific classes not in ScanNet200
+                explicit_map = {
+                    "piano bench": "bench",
+                    "roomba": "vacuum cleaner",
+                    "toolbox": "box",
+                    "doors": "door",
+                    "doorframe": "doorframe",
+                }
+                
+                for i, name in enumerate(per_scene_names):
+                    if name in reduced_names:
+                        scene_to_full_map[i] = reduced_names.index(name)
+                    elif name in explicit_map and explicit_map[name] in reduced_names:
+                        scene_to_full_map[i] = reduced_names.index(explicit_map[name])
+                    else:
+                        # Try variants (plural, etc.)
+                        variants = [name.rstrip('s'), name.replace(' cabinets', ' cabinet'), name.lower()]
+                        matched = False
+                        for variant in variants:
+                            if variant in reduced_names:
+                                scene_to_full_map[i] = reduced_names.index(variant)
+                                matched = True
+                                break
+                        if not matched:
+                            unmapped_classes.append(name)
+                
+                print(f"[Eval] ACADEMIC MODE: Using full {len(reduced_names)}-class taxonomy")
+                print(f"[Eval] Mapped {len(scene_to_full_map)}/{len(per_scene_names)} per-scene classes")
+                if unmapped_classes:
+                    print(f"[Eval] UNMAPPED classes: {unmapped_classes}")
+                
+                eval_config = {
+                    "class_names_reduced": reduced_names,
+                    "num_classes": len(reduced_names),
+                    "ignore": [-1],
+                    "map_to_reduced": map_to_reduced  # For GT mapping
+                }
+            else:
+                # RAW MODE: Use per-scene labels
+                reduced_names = self.loader.class_names
+                print(f"[Eval] RAW MODE: Using {len(reduced_names)} per-scene labels")
+                
+                eval_config = {
+                    "class_names_reduced": reduced_names,
+                    "num_classes": len(reduced_names),
+                    "ignore": [-1],
+                    "map_to_reduced": None
+                }
         else:
-            # Fallback to eval_info.yaml (Replica)
-            eval_config_path = "eval_info.yaml"
-            if not os.path.exists(eval_config_path):
-                eval_config_path = os.path.join(self.loader.dataset_path, "eval_info.yaml")
-
+            # Replica
+            eval_config_path = os.path.join(self.loader.dataset_path, "eval_info.yaml")
             if os.path.exists(eval_config_path):
                 with open(eval_config_path, 'r') as f:
                     eval_config = yaml.safe_load(f)
                 reduced_names = eval_config.get("class_names_reduced", [])
                 print(f"[Eval] Using Replica taxonomy: {len(reduced_names)} classes")
             else:
-                print(f"{Log.RED}[Error] No class names available. Cannot evaluate.{Log.END}")
+                print(f"{Log.RED}[Error] No class names available.{Log.END}")
                 return None
 
-        # 3. CLASSIFICATION - SAM3 Semantic vs CLIP
-        # Check if we have SAM3 semantic labels (sam3_semantic mode)
+        # 3. CLASSIFICATION - Use SAM3 runtime labels, map to 200-class
         ordered_obj_ids = list(self.semantic_mapper.objects.keys())
         
-        # Count how many objects have direct SAM3 semantic labels
         sam3_labeled_count = sum(
             1 for obj in self.semantic_mapper.objects.values() 
             if obj.semantic_class_idx >= 0
         )
         
-        use_sam3_labels = sam3_labeled_count > len(ordered_obj_ids) * 0.5  # Use SAM3 if >50% have labels
+        use_sam3_labels = sam3_labeled_count > len(ordered_obj_ids) * 0.5
         
         if use_sam3_labels:
-            # --- SAM3 SEMANTIC MODE: Use direct labels from text-prompted segmentation ---
+            # --- SAM3 SEMANTIC MODE ---
             print(f"{Log.GREEN}[Eval] Using SAM3 Semantic labels ({sam3_labeled_count}/{len(ordered_obj_ids)} objects){Log.END}")
             
-            # Note: With the filtered->full index mapping fix, Instance3D now stores
-            # full taxonomy indices directly (0-199), so no additional mapping is needed here
-            filtered_classes = self.loader.class_names if hasattr(self.loader, 'class_names') else reduced_names
-            print(f"[Eval] SAM3 indices already mapped to full taxonomy ({len(reduced_names)} classes)")
+            # ACADEMIC MODE: SigLIP should validate using MAPPED 200-class names
+            # This ensures we compare against "bench" embedding, not "piano bench"
+            per_scene_names = self.loader.class_names if hasattr(self.loader, 'class_names') else reduced_names
+            validated_labels = self._validate_with_siglip_kpool(
+                per_scene_names, 
+                scene_to_full_map=scene_to_full_map,
+                full_class_names=reduced_names if scene_to_full_map else None
+            )
             
-            # --- SigLIP K-Pool Validation ---
-            # Pass full taxonomy (reduced_names) since Instance3D stores full taxonomy indices
-            validated_labels = self._validate_with_siglip_kpool(reduced_names)
-            
-            # Fix #3: Pre-compute CLIP classifications as fallback for low-vote objects
+            # CLIP fallback for low-vote objects
             clip_fallback = {}
             try:
                 clip_info = self.semantic_mapper.classify_instances(reduced_names, th=0)
@@ -2442,39 +2483,32 @@ class ReplicaFusionPipeline:
                 sam3_class = obj.semantic_class_idx
                 
                 if obj_id in validated_labels:
-                    # High-vote objects: use SAM3 + SigLIP validated label
                     class_idx = validated_labels[obj_id]
                     if class_idx != sam3_class:
                         override_count += 1
                 elif obj_id in clip_fallback and clip_fallback[obj_id] >= 0:
-                    # Fix #3: Low-vote objects: use CLIP classification instead of unreliable single SAM3 vote
                     class_idx = clip_fallback[obj_id]
                     clip_fallback_count += 1
                 else:
                     class_idx = sam3_class
                 
+                # ACADEMIC MODE: Map per-scene index -> 200-class index
+                if scene_to_full_map and class_idx in scene_to_full_map:
+                    class_idx = scene_to_full_map[class_idx]
+                
                 if class_idx >= 0 and class_idx < len(reduced_names):
                     lookup_table[obj_id] = class_idx
                     matched_count += 1
             
-            print(f"[Eval] Assigned {matched_count} objects ({override_count} overridden by SigLIP, {clip_fallback_count} via CLIP fallback).")
+            print(f"[Eval] Assigned {matched_count} objects ({override_count} SigLIP overrides, {clip_fallback_count} CLIP fallback).")
         else:
-            # --- CLIP MODE: Standard similarity-based classification ---
-            print(f"[Eval] Running CLIP Classification via Semantic Mapper Query on {len(reduced_names)} classes...")
+            # --- CLIP MODE ---
+            print(f"[Eval] Running CLIP Classification on {len(reduced_names)} classes...")
             
-            # This returns {'classes': [id, ...], 'conf': [...]}}
             instances_info = self.semantic_mapper.classify_instances(reduced_names, th=0)
             pred_class_indices = instances_info["classes"]
-            pred_confidences = instances_info["conf"]
             
-            # Log classification confidence stats
-            valid_confs = pred_confidences[pred_class_indices >= 0]
-            if len(valid_confs) > 0:
-                print(f"[Eval] Confidence stats: min={valid_confs.min():.3f}, max={valid_confs.max():.3f}, mean={valid_confs.mean():.3f}")
-            
-            # Map Object ID -> Predicted Class ID
             lookup_table = np.full(max(ordered_obj_ids) + 1 if ordered_obj_ids else 1, -1, dtype=np.int64)
-            
             matched_count = 0
             for i, obj_id in enumerate(ordered_obj_ids):
                 class_idx = pred_class_indices[i]
@@ -2484,23 +2518,23 @@ class ReplicaFusionPipeline:
                     
             print(f"[Eval] Classified {matched_count} objects via CLIP.")
         
-        # --- DIAGNOSTIC: Log vote distributions for debugging ---
-        self._log_vote_distributions(reduced_names)
-
-        # 4. Load GT Mesh - supports both ScanNet and Replica formats
+        # --- DIAGNOSTIC ---
+        # Use per-scene class names for vote diagnostic (stored indices are per-scene, not 200-class)
+        per_scene_names_for_diag = self.loader.class_names if hasattr(self.loader, 'class_names') else reduced_names
+        self._log_vote_distributions(per_scene_names_for_diag)
+        
+        # 4. Load GT Mesh
         scene_name = self.scene_name
         gt_mesh_candidates = [
-            # ScanNet format
             self.loader.dataset_path / f"{scene_name}_vh_clean_2.ply",
             self.loader.dataset_path / f"{scene_name}_vh_clean.ply",
-            # Replica format
             self.loader.dataset_path.parent / f"{scene_name}_mesh.ply",
             self.loader.dataset_path / f"{scene_name}_mesh.ply",
         ]
         gt_mesh_path = next((p for p in gt_mesh_candidates if p.exists()), None)
         
         if gt_mesh_path is None:
-            print(f"[Eval] GT Mesh not found. Tried: {[str(p.name) for p in gt_mesh_candidates]}")
+            print(f"[Eval] GT Mesh not found.")
             return None
         
         print(f"[Eval] Using GT Mesh: {gt_mesh_path.name}")
@@ -2511,7 +2545,6 @@ class ReplicaFusionPipeline:
         gt_vertices = torch.from_numpy(gt_vertices).float()
 
         pcd_eval = pcd_pred.clone()
-
         print(f"[Eval] Projecting {len(pcd_eval)} SLAM points to {len(gt_vertices)} GT vertices...")
         
         # 5. Instance-First Projection
@@ -2519,83 +2552,71 @@ class ReplicaFusionPipeline:
             pcd_ins_ids.squeeze().cpu(), 
             pcd_eval.cpu(), 
             gt_vertices, 
-            filter_unasigned=False
+            filter_unasigned=True
         )
 
         # 6. Generate Final Labels
-        # lookup_table maps Instance ID -> Reduced Class ID directly now
         max_ins_id = lookup_table.shape[0]
-        # Handle instances that might be out of bounds (though unlikely with tight loop)
         safe_indices = mesh_instance_ids.numpy().astype(int)
         safe_indices[safe_indices >= max_ins_id] = -1
         pred_labels_np = np.full(safe_indices.shape, -1, dtype=np.int64)
         valid_mask = safe_indices >= 0
         pred_labels_np[valid_mask] = lookup_table[safe_indices[valid_mask]]
 
-        # 7. Save & Eval
+        # 7. Save predictions
         os.makedirs(self.output_dir, exist_ok=True)
         pred_txt_path = os.path.join(self.output_dir, f"{self.scene_name}.txt")
         np.savetxt(pred_txt_path, pred_labels_np, fmt="%d")
 
-        # Find GT labels file
-        # Priority: raw_gt (per-scene raw labels) > scannet200_gt > semantic_gt > Replica fallback
-        scannet_root = self.loader.dataset_path.parent.parent  # scannet_data/
+        # 8. Find GT labels (academic uses scannet200_gt + map_to_reduced)
+        scannet_root = self.loader.dataset_path.parent.parent
         gt_txt_path = None
 
-        # 1. RAW GT: per-scene raw labels from aggregation.json (for open-vocabulary eval)
         if isinstance(self.loader, ScanNet):
-            raw_gt = scannet_root / "raw_gt" / f"{self.scene_name}.txt"
-            if raw_gt.exists():
-                gt_txt_path = raw_gt
-                print(f"[Eval] Using RAW GT (open-vocabulary): {gt_txt_path}")
+            if eval_mode == "academic":
+                # ACADEMIC: Use scannet200_gt (raw ScanNet IDs, mapped via map_to_reduced)
+                scannet200_gt = scannet_root / "scannet200_gt" / f"{self.scene_name}.txt"
+                if scannet200_gt.exists():
+                    gt_txt_path = scannet200_gt
+                    print(f"[Eval] ACADEMIC: Using ScanNet200 GT + map_to_reduced")
+            else:
+                # RAW: Use raw_gt (per-scene indices, no mapping)
+                raw_gt = scannet_root / "raw_gt" / f"{self.scene_name}.txt"
+                if raw_gt.exists():
+                    gt_txt_path = raw_gt
+                    eval_config["map_to_reduced"] = None
+                    print(f"[Eval] RAW: Using per-scene GT")
 
-        # 2. ScanNet200: pre-generated fine-grained GT labels (needs map_to_reduced)
+        # Fallback
         if gt_txt_path is None:
-            scannet200_gt = scannet_root / "scannet200_gt" / f"{self.scene_name}.txt"
-            if scannet200_gt.exists():
-                gt_txt_path = scannet200_gt
-                print(f"[Eval] Using ScanNet200 GT: {gt_txt_path}")
-
-        # 3. semantic_gt (ScanNet20 / Replica)
-        if gt_txt_path is None:
-            for candidate in [
-                self.loader.dataset_path.parent / "semantic_gt" / f"{self.scene_name}.txt",
-                scannet_root / "semantic_gt" / f"{self.scene_name}.txt",
-            ]:
+            for candidate in [scannet_root / "semantic_gt" / f"{self.scene_name}.txt",
+                            self.loader.dataset_path / f"{self.scene_name}.txt"]:
                 if candidate.exists():
                     gt_txt_path = candidate
-                    print(f"[Eval] Using semantic GT: {gt_txt_path}")
+                    print(f"[Eval] Fallback GT: {gt_txt_path}")
                     break
 
-        # 4. Replica fallback: scene directory
-        if gt_txt_path is None:
-            replica_gt = self.loader.dataset_path / f"{self.scene_name}.txt"
-            if replica_gt.exists():
-                gt_txt_path = replica_gt
-                print(f"[Eval] Using Replica GT: {gt_txt_path}")
-
+        # 9. Evaluate
         if gt_txt_path is not None and gt_txt_path.exists():
-            print(f"[Eval] Comparing against GT: {gt_txt_path}")
-
-            dataset_info = eval_config.copy() if eval_config else {}
-            dataset_info["num_classes"] = len(reduced_names)
-            dataset_info["class_names"] = reduced_names
-
+            print(f"[Eval] GT: {gt_txt_path}")
+            dataset_info = {
+                "num_classes": len(reduced_names),
+                "class_names": reduced_names,
+                "class_names_reduced": reduced_names,
+                "ignore": eval_config.get("ignore", [-1]),
+                "map_to_reduced": eval_config.get("map_to_reduced", None)
+            }
             miou, _ = eval_utils.eval_semantics(
-                output_path=self.output_dir, 
+                output_path=self.output_dir,
                 gt_path=str(gt_txt_path.parent),
                 scenes=[self.scene_name],
                 dataset_info=dataset_info,
                 verbose=True
             )
-            
-            # Print metrics to console
             print(f"\n{Log.GREEN}[Eval] Scene: {self.scene_name} | mIoU: {miou:.2f}%{Log.END}\n")
-            
             return {"scene": self.scene_name, "miou": miou}
         
         return 0.0
-    
     def _generate_gt_txt(self, mesh_path, out_path):
         from plyfile import PlyData
         plydata = PlyData.read(mesh_path)
@@ -2677,6 +2698,18 @@ class ReplicaFusionPipeline:
             
             # Load map_to_reduced - supports both ScanNet and Replica formats
             map_to_reduced = self._load_gt_id_mapping(class_names)
+            
+            # For ScanNet, map_to_reduced returns indices into 200-class taxonomy, not per-scene
+            # Load the 200-class names for proper GT label lookup
+            gt_class_names = class_names  # Default to per-scene names
+            if isinstance(self.loader, ScanNet):
+                scannet200_cfg_path = Path(__file__).parent / "scannet200.yaml"
+                if scannet200_cfg_path.exists():
+                    with open(scannet200_cfg_path, 'r') as f:
+                        scannet_cfg = yaml.safe_load(f)
+                    if "class_names_reduced" in scannet_cfg:
+                        gt_class_names = scannet_cfg["class_names_reduced"]
+                        print(f"[VoteDiag] Using 200-class taxonomy for GT lookup ({len(gt_class_names)} classes)")
 
             gt_vertices = None
             gt_semantic_ids = None
@@ -2753,8 +2786,8 @@ class ReplicaFusionPipeline:
                         majority_raw_id = int(unique[np.argmax(counts)])
                         # Convert raw class ID to reduced index using map_to_reduced
                         reduced_idx = map_to_reduced.get(majority_raw_id, -1)
-                        if 0 <= reduced_idx < len(class_names):
-                            gt_instance_labels[oid] = class_names[reduced_idx]
+                        if 0 <= reduced_idx < len(gt_class_names):
+                            gt_instance_labels[oid] = gt_class_names[reduced_idx]
                         else:
                             gt_instance_labels[oid] = f"unmapped({majority_raw_id})"
                     print(f"[VoteDiag] Loaded GT labels for {len(gt_instance_labels)} instances")
@@ -2902,7 +2935,7 @@ class ReplicaFusionPipeline:
             print(f"\n[VoteDiag] Detailed log saved to: {log_path}")
         print(f"{Log.HEADER}======================================{Log.END}\n")
 
-    def _validate_with_siglip_kpool(self, class_names: list) -> dict:
+    def _validate_with_siglip_kpool(self, class_names: list, scene_to_full_map: dict = None, full_class_names: list = None) -> dict:
         """
         SigLIP K-Pool Validation: Override SAM3's classification using SigLIP
         against the pool of classes that SAM3 has voted for.
@@ -2912,8 +2945,14 @@ class ReplicaFusionPipeline:
           2. Compute SigLIP similarity against ONLY those classes
           3. Return SigLIP's pick as the validated class
         
+        Args:
+            class_names: Per-scene class names (for index lookup)
+            scene_to_full_map: Optional mapping from per-scene index -> 200-class index (academic mode)
+            full_class_names: Optional 200-class names (for text embeddings in academic mode)
+        
         Returns:
             dict: {obj_id: validated_class_idx} for all validated objects
+                  In academic mode with mapping, returns 200-class indices directly
         """
         validation_config = self.config.get("siglip_validation", {})
         enabled = validation_config.get("enabled", True)
@@ -2987,6 +3026,19 @@ class ReplicaFusionPipeline:
             candidate_indices = list(sam3_votes.keys())
             candidate_names = [class_names[i] if 0 <= i < len(class_names) else f"idx_{i}" for i in candidate_indices]
             
+            # ACADEMIC MODE: Use mapped 200-class names for text embeddings
+            # This ensures we compare against "bench" embedding, not "piano bench"
+            if scene_to_full_map and full_class_names:
+                # Map per-scene indices to 200-class indices for embedding lookup
+                candidate_full_indices = [scene_to_full_map.get(i, -1) for i in candidate_indices]
+                candidate_embed_names = [
+                    full_class_names[fi] if fi >= 0 and fi < len(full_class_names) else candidate_names[j]
+                    for j, fi in enumerate(candidate_full_indices)
+                ]
+            else:
+                candidate_embed_names = candidate_names
+                candidate_full_indices = None
+            
             if len(candidate_indices) == 0:
                 validated_labels[obj_id] = sam3_class
                 continue
@@ -3000,9 +3052,10 @@ class ReplicaFusionPipeline:
                 cg = self.semantic_mapper.clip_generator
                 
                 # Compute ensemble text embeddings (mean across 80 templates per class)
-                n_cands = len(candidate_names)
+                # In academic mode, use MAPPED 200-class names (e.g., "bench" instead of "piano bench")
+                n_cands = len(candidate_embed_names)
                 txt_embeds = torch.zeros((n_cands, img_feat.shape[-1]), device=self.device)
-                for j, name in enumerate(candidate_names):
+                for j, name in enumerate(candidate_embed_names):
                     # Format with all templates and mean-pool
                     templated = [t.format(name.replace("-", " ")) for t in IMAGENET_TEMPLATES]
                     embed = cg.get_txt_embedding(templated).mean(0, keepdim=True).float()
@@ -3140,7 +3193,7 @@ class ReplicaFusionPipeline:
         print(f"{Log.HEADER}================================{Log.END}\n")
         return validated_labels
 
-def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode="ensemble", mask_mode="sam3", output_dir=None, script_dir=None, llm_prompts=None, sam3_selection_method="first", dataset_type="replica"):
+def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode="ensemble", mask_mode="sam3", output_dir=None, script_dir=None, llm_prompts=None, sam3_selection_method="first", dataset_type="replica", eval_mode="academic"):
     # 1. Output Directory Logic
     if output_dir is None:
         output_dir = os.path.join(project_root, "results", dataset_type, prompt_mode, mask_mode, scene)
@@ -3200,6 +3253,97 @@ def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode
         print(f"[Error] No frames found in {dataset_config['input_path']}")
         return None
 
+    # 3.5 EVAL MODE & CLASS NAME MAPPING (must happen BEFORE SAM3 setup)
+    # This determines whether we use per-scene names or mapped 200-class names
+    scene_to_full_map = {}  # Maps per-scene index -> 200-class index
+    mapped_class_names = loader.class_names  # Default: use per-scene names
+    
+    if isinstance(loader, ScanNet) and eval_mode == "academic":
+        scannet200_config_path = Path(script_dir) / "scannet200.yaml" if script_dir else Path("scannet200.yaml")
+        if scannet200_config_path.exists():
+            with open(scannet200_config_path, 'r') as f:
+                full_config = yaml.safe_load(f)
+            reduced_names = full_config.get("class_names_reduced", [])
+            
+            # Build mapping: per-scene class name -> 200-class name
+            explicit_map = {
+                "piano bench": "bench",
+                "roomba": "vacuum cleaner",
+                "toolbox": "box",
+                "doors": "door",
+                "doorframe": "doorframe",
+            }
+            
+            mapped_class_names = []
+            for i, name in enumerate(loader.class_names):
+                if name in reduced_names:
+                    scene_to_full_map[i] = reduced_names.index(name)
+                    mapped_class_names.append(name)
+                elif name in explicit_map and explicit_map[name] in reduced_names:
+                    scene_to_full_map[i] = reduced_names.index(explicit_map[name])
+                    mapped_class_names.append(explicit_map[name])
+                else:
+                    # Try variants
+                    variants = [name.rstrip('s'), name.replace(' cabinets', ' cabinet'), name.lower()]
+                    matched = False
+                    for variant in variants:
+                        if variant in reduced_names:
+                            scene_to_full_map[i] = reduced_names.index(variant)
+                            mapped_class_names.append(variant)
+                            matched = True
+                            break
+                    if not matched:
+                        mapped_class_names.append(name)  # Keep original if no mapping
+            
+            print(f"[Eval] ACADEMIC MODE: Mapped {len(scene_to_full_map)}/{len(loader.class_names)} classes to 200-class taxonomy")
+            print(f"[Eval] Mapped names: {mapped_class_names[:5]}...")
+    
+    elif isinstance(loader, ScanNet) and eval_mode == "discover":
+        # DISCOVER MODE: Use RAM to discover classes present in the scene
+        scannet200_config_path = Path(script_dir) / "scannet200.yaml" if script_dir else Path("scannet200.yaml")
+        if scannet200_config_path.exists():
+            with open(scannet200_config_path, 'r') as f:
+                full_config = yaml.safe_load(f)
+            reduced_names = full_config.get("class_names_reduced", [])
+            
+            # Import and run RAM discovery
+            try:
+                from discover import discover_with_fallback
+                
+                print(f"[Eval] DISCOVER MODE: Running RAM-based class discovery...")
+                discovered_classes = discover_with_fallback(
+                    loader=loader,
+                    scannet200_classes=reduced_names,
+                    fallback_classes=loader.class_names if hasattr(loader, 'class_names') else None,
+                    n_frames=20,
+                    min_occurrences=2,
+                    device=DEVICE,
+                    verbose=True
+                )
+                
+                # Use discovered classes as mapped_class_names
+                mapped_class_names = discovered_classes
+                
+                # Build scene_to_full_map for discovered classes
+                for i, name in enumerate(discovered_classes):
+                    if name in reduced_names:
+                        scene_to_full_map[i] = reduced_names.index(name)
+                
+                print(f"[Eval] DISCOVER MODE: Found {len(mapped_class_names)} classes via RAM")
+                print(f"[Eval] Discovered: {mapped_class_names[:10]}{'...' if len(mapped_class_names) > 10 else ''}")
+                
+            except ImportError as e:
+                print(f"[Eval] DISCOVER MODE FAILED: {e}")
+                print(f"[Eval] Falling back to RAW MODE with per-scene labels")
+                mapped_class_names = loader.class_names
+                eval_mode = "raw"  # Fall back to raw mode
+            except Exception as e:
+                print(f"[Eval] DISCOVER MODE ERROR: {e}")
+                print(f"[Eval] Falling back to per-scene labels from aggregation.json")
+                mapped_class_names = loader.class_names
+    else:
+        print(f"[Eval] RAW MODE: Using {len(loader.class_names)} per-scene class names")
+
     # 4. Setup Mask Generator (Internally constructed)
     weights_path = os.path.join(script_dir, "weights", "mobile_sam.pt") if script_dir else "weights/mobile_sam.pt"
     sam3_weights = os.path.join(script_dir, "weights", "sam3.pt") if script_dir else "weights/sam3.pt"
@@ -3215,19 +3359,32 @@ def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode
     }
 
     # For sam3_semantic mode, pass text prompts for text-prompted segmentation
-    # IMPORTANT: SAM3 ALWAYS receives raw class names for fair comparison across prompt modes
-    # Only SigLIP text embeddings differ between ensemble/llm modes
-    sam3_prompt_mapping = {}  # Track which prompts were selected for SAM3
+    # ACADEMIC MODE: Use mapped 200-class names (e.g., "bench" instead of "piano bench")
+    # RAW MODE: Use per-scene class names
+    # DISCOVER MODE: Use RAM-discovered class names
+    sam3_prompt_mapping = {}
     if mask_mode == "sam3_semantic":
-        # Always use raw class names for SAM3 (ensures comparable experiments)
-        sam3_prompts = loader.class_names
-        for cn in loader.class_names:
-            sam3_prompt_mapping[cn] = {
-                "selected_prompt": cn,
-                "all_prompts": [cn],
-                "method": "raw_class_name"
-            }
-        print(f"[SAM3] Using raw class names for text-prompted segmentation (prompt_mode={prompt_mode} affects SigLIP only)")
+        sam3_prompts = mapped_class_names  # Use mapped/discovered names
+        
+        if eval_mode == "discover":
+            # In discover mode, mapped_class_names are discovered classes (not 1:1 with loader.class_names)
+            for i, name in enumerate(mapped_class_names):
+                sam3_prompt_mapping[name] = {
+                    "selected_prompt": name,
+                    "all_prompts": [name],
+                    "method": "ram_discovered"
+                }
+            print(f"[SAM3] Using {len(mapped_class_names)} RAM-discovered class names for text-prompted segmentation")
+        else:
+            # Academic/Raw mode: 1:1 mapping with loader.class_names
+            for i, cn in enumerate(loader.class_names):
+                mapped_name = mapped_class_names[i] if i < len(mapped_class_names) else cn
+                sam3_prompt_mapping[cn] = {
+                    "selected_prompt": mapped_name,
+                    "all_prompts": [mapped_name],
+                    "method": "academic_mapped" if mapped_name != cn else "raw_class_name"
+                }
+            print(f"[SAM3] Using {'mapped 200-class' if eval_mode == 'academic' else 'per-scene'} names for text-prompted segmentation")
     else:
         sam3_prompts = None
     mask_gen = MaskGenerator(mask_gen_config, scene_name=scene, device=DEVICE, class_names=sam3_prompts)
@@ -3243,13 +3400,14 @@ def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode
     backbone = _SEMANTIC_CACHE[sem_cfg['name']]
     
     # Check for pre-computed ScanNet200 embeddings cache (200 classes)
-    scannet200_cache = Path(f"cache/scannet200_{sem_cfg['name']}_embeddings.pt")
+    # IMPORTANT: Cache key includes eval_mode to separate academic vs raw embeddings
+    scannet200_cache = Path(f"cache/scannet200_{sem_cfg['name']}_embeddings_{eval_mode}.pt")
     if isinstance(loader, ScanNet) and scannet200_cache.exists():
-        print(f"[Cache] Loading pre-computed ScanNet200 embeddings from: {scannet200_cache}")
+        print(f"[Cache] Loading pre-computed ScanNet200 embeddings ({eval_mode}) from: {scannet200_cache}")
         full_text_bank = torch.load(scannet200_cache, map_location=DEVICE)
         
-        # Filter to scene classes OR use full 200 for SigLIP validation
-        scene_text_bank = {k: v for k, v in full_text_bank.items() if k in loader.class_names}
+        # Filter to mapped class names (200-class names in academic mode)
+        scene_text_bank = {k: v for k, v in full_text_bank.items() if k in mapped_class_names}
         print(f"[Cache] Using {len(scene_text_bank)}/{len(full_text_bank)} embeddings for scene classes")
         
         # Store full bank for SigLIP validation (can query any of 200 classes)
@@ -3274,48 +3432,9 @@ def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode
             "map_every": 10, 
             "downscale_ratio": 3,
             "k_pooling": 3,            
-            "max_frame_points": 80000,  # More points for accuracy
-            "max_total_points": 500000, # Allow larger point cloud
-            "voxel_size": 0.02          # 2cm voxel grid (finer)
-        },
-        "tracking": { "track_every": 1 },
-        "semantic": { "segment_every": 10 },
-        "track_th": 75,
-        "th_centroid": 1.5,
-        "th_cossim": 0.80,
-        "match_distance_th": 0.03,
-        "clip": { 
-            "embed_type": "fused", 
-            "k_top_views": 10, 
-            "mask_res": 384,
-            "dense_features": True
-        },
-        "sam": { "mask_res": 384, "nms_iou_th": 0.5, "nms_score_th": 0.8 },
-        "detailed_logging": False,
-        "vis": { "stream": False },
-        "siglip_validation": {
-            "enabled": True,
-            "min_votes": 3,                # Require more votes for stable K-pool
-            "min_keyframes": 5,            # Filter noisy single-frame objects
-            "min_siglip_conf": 0.5,        # SigLIP must be this confident to override
-            "temperature": 0.1,            # Softmax temperature for K-pool
-            "synonym_threshold": 0.86,     # Text-embed cosine sim to detect near-synonyms
-        },
-        "output_dir": output_dir, # <--- Passed here
-        "device": DEVICE
-    }
-
-    # 6. Pipeline Config
-    pipeline_config = {
-        "sem_name": sem_cfg['name'],
-        "max_frames": 5000,
-        "mapping": { 
-            "map_every": 10, 
-            "downscale_ratio": 3,
-            "k_pooling": 3,            
-            "max_frame_points": 80000,  # More points for accuracy
-            "max_total_points": 500000, # Allow larger point cloud
-            "voxel_size": 0.02          # 2cm voxel grid (finer)
+            "max_frame_points": 80000,
+            "max_total_points": 500000,
+            "voxel_size": 0.02
         },
         "tracking": { "track_every": 1 },
         "semantic": { "segment_every": 10 },
@@ -3333,13 +3452,15 @@ def run_scene_unified(scene, sem_cfg, project_root, cam_config=None, prompt_mode
         "vis": { "stream": False },
         "siglip_validation": {
             "enabled": True,
-            "min_votes": 1,                # Allow validation of small objects
-            "min_keyframes": 1,            # Critical for ScanNet (objects appear in few frames)
-            "min_siglip_conf": 0.20,       # Balanced threshold
-            "temperature": 0.1,            # Softmax temperature for K-pool
-            "synonym_threshold": 0.86,     # Text-embed cosine sim to detect near-synonyms
+            "min_votes": 1,
+            "min_keyframes": 1,
+            "min_siglip_conf": 0.20,
+            "temperature": 0.1,
+            "synonym_threshold": 0.86,
         },
-        "output_dir": output_dir, # <--- Passed here
+        # Evaluation mode: "academic" (200-class ScanNet200) or "raw" (per-scene labels)
+        "eval_mode": eval_mode,  # Use the eval_mode set earlier in initialization
+        "output_dir": output_dir,
         "device": DEVICE
     }
 
@@ -3385,7 +3506,18 @@ def main():
     # Options: 'mobile_sam' (Fast, TinyViT) | 'sam3' (Heavy, Video) | 'sam3_semantic' (Text-prompted, needs sam3.pt)
     CURRENT_MASK_MODE = 'sam3_semantic'
 
-    # 3. LLM Prompt Generation Config (only used when CURRENT_PROMPT_MODE = 'llm')
+    # 3. Evaluation Mode
+    # Options: 'academic' (200-class ScanNet200 GT) | 'raw' (per-scene labels) | 'discover' (RAM-based class discovery)
+    CURRENT_EVAL_MODE = 'academic'
+    
+    # 3b. RAM Discovery Config (only used when CURRENT_EVAL_MODE = 'discover')
+    DISCOVERY_CONFIG = {
+        "n_frames": 20,           # Number of frames to sample for discovery
+        "min_occurrences": 2,     # Minimum frame count to include a class
+        "use_fallback": False,     # Fall back to aggregation.json if RAM fails
+    }
+
+    # 4. LLM Prompt Generation Config (only used when CURRENT_PROMPT_MODE = 'llm')
     LLM_CONFIG = {
         "model_name": "Qwen/Qwen2.5-7B-Instruct",     # HuggingFace model ID
         "num_prompts": 5,                              # Prompts per class
@@ -3420,8 +3552,8 @@ def main():
         cam_config_path = os.path.join(script_dir, "scannet.yaml")  # Shared ScanNet camera config
         SCENES = ["scene0011_00", "scene0050_00", "scene0231_00", "scene0378_00", "scene0518_00"]
         # SCENES = ["scene0011_00"]
-        # SCENES = ["scene0050_00", "scene0231_00", "scene0378_00", "scene0518_00"]
-        SCENES = ["scene0050_00"]
+        SCENES = ["scene0011_00","scene0050_00", "scene0231_00", "scene0378_00", "scene0518_00"]
+        # SCENES = ["scene0050_00"]
     else:
         print(f"[Error] Unknown dataset: {CURRENT_DATASET}")
         return
@@ -3537,7 +3669,8 @@ def main():
                     script_dir=script_dir,
                     llm_prompts=llm_prompts,
                     sam3_selection_method=LLM_CONFIG.get("sam3_selection_method", "first"),
-                    dataset_type=CURRENT_DATASET
+                    dataset_type=CURRENT_DATASET,
+                    eval_mode=CURRENT_EVAL_MODE
                 )
                 if res: 
                     results.append(res)
